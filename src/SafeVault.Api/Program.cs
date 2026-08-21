@@ -1,0 +1,20 @@
+using System.Security.Claims;
+using System.Text;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+using SafeVault.Api.Data;
+using SafeVault.Api.Models;
+using SafeVault.Api.Security;
+var builder=WebApplication.CreateBuilder(args);
+builder.Services.AddSingleton<Database>(); builder.Services.AddSingleton<JwtService>();
+var key=builder.Configuration["Jwt:Key"]??"CHANGE_THIS_DEVELOPMENT_KEY_32_CHARS_MINIMUM_12345";
+var issuer=builder.Configuration["Jwt:Issuer"]??"SafeVault"; var audience=builder.Configuration["Jwt:Audience"]??"SafeVaultClient";
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o=>o.TokenValidationParameters=new TokenValidationParameters{ValidateIssuerSigningKey=true,IssuerSigningKey=new SymmetricSecurityKey(Encoding.UTF8.GetBytes(key)),ValidateIssuer=true,ValidIssuer=issuer,ValidateAudience=true,ValidAudience=audience,ValidateLifetime=true,ClockSkew=TimeSpan.FromMinutes(1)});
+builder.Services.AddAuthorization(o=>o.AddPolicy("AdminOnly",p=>p.RequireRole("admin")));
+var app=builder.Build(); app.UseHttpsRedirection(); app.UseAuthentication(); app.UseAuthorization(); await app.Services.GetRequiredService<Database>().InitializeAsync();
+app.MapPost("/api/register",async(RegisterRequest r,Database db)=>{ if(!InputValidator.IsValidUsername(r.Username)) return Results.BadRequest(new{error="Invalid username."}); if(!InputValidator.IsValidEmail(r.Email)) return Results.BadRequest(new{error="Invalid email."}); if(!InputValidator.IsStrongPassword(r.Password)) return Results.BadRequest(new{error="Weak password."}); if(await db.FindUserByUsernameAsync(r.Username) is not null) return Results.Conflict(new{error="Username exists."}); var hash=BCrypt.Net.BCrypt.HashPassword(r.Password,12); var id=await db.CreateUserAsync(r.Username,r.Email,hash,"user"); return Results.Created($"/api/users/{id}",new{id});});
+app.MapPost("/api/login",async(LoginRequest r,Database db,JwtService jwt)=>{ var u=await db.FindUserByUsernameAsync(r.Username); if(u is null || !BCrypt.Net.BCrypt.Verify(r.Password,u.PasswordHash)) return Results.Unauthorized(); return Results.Ok(new{accessToken=jwt.CreateToken(u)});});
+app.MapPost("/api/vault",async(VaultRecordRequest r,ClaimsPrincipal p,Database db)=>{ var sub=p.FindFirstValue(ClaimTypes.NameIdentifier)??p.FindFirstValue("sub"); if(!int.TryParse(sub,out var uid)) return Results.Unauthorized(); var title=InputValidator.SanitizePlainText(r.Title); var content=InputValidator.SanitizePlainText(r.Content); if(string.IsNullOrWhiteSpace(title)||string.IsNullOrWhiteSpace(content)) return Results.BadRequest(); var id=await db.CreateRecordAsync(title,content,uid); return Results.Created($"/api/vault/{id}",new{id,title,content});}).RequireAuthorization();
+app.MapGet("/api/admin/dashboard",()=>Results.Ok(new{message="Admin access granted."})).RequireAuthorization("AdminOnly");
+app.MapGet("/api/health",()=>Results.Ok(new{status="ok"})); app.Run();
+public partial class Program { }
